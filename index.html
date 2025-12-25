@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Stable Matching with Leader / Follower Roles</title>
+    <style>
+        body { font-family: sans-serif; margin: 20px; max-width: 800px; line-height: 1.6; }
+        h1 { font-size: 24px; }
+        label { display: block; margin-top: 15px; font-weight: bold; }
+        input, textarea { width: 100%; padding: 8px; margin-top: 5px; border: 1px solid #ccc; border-radius: 4px; box-sizing: border-box; font-family: monospace; }
+        textarea { height: 150px; }
+        button { margin-top: 20px; width: 100%; padding: 10px; background-color: #eee; cursor: pointer; border: 1px solid #ccc; font-size: 16px; }
+        button:hover { background-color: #ddd; }
+        #output { background-color: #f9f9f9; padding: 15px; border-radius: 4px; font-family: monospace; white-space: pre-wrap; margin-top: 20px; border: 1px solid #ddd; }
+    </style>
+</head>
+<body>
+
+    <h1>Stable Matching (Bipartite View)</h1>
+
+    <label>Number of agents:</label>
+    <input type="number" id="numAgents" placeholder="e.g. 4">
+
+    <label>Preferences (one line per agent):</label>
+    <textarea id="preferences" placeholder="2 3 4&#10;3 1 4&#10;1 2 4&#10;1 2 3"></textarea>
+
+    <label>Role preferences (L/F):</label>
+    <input type="text" id="roles" placeholder="L L L L">
+
+    <button onclick="runMechanism()">Run Mechanism</button>
+
+    <div id="output"></div>
+
+    <script>
+        // --- 1. Deferred Acceptance ---
+        function deferredAcceptance(proposers, receivers, prefP, prefR) {
+            let free = [...proposers];
+            let proposals = {};
+            proposers.forEach(p => proposals[p] = []);
+            let matchR = {}; 
+            let matchP = {}; 
+
+            while (free.length > 0) {
+                let p = free.shift();
+                if (!prefP[p]) continue;
+
+                for (let r of prefP[p]) {
+                    if (proposals[p].includes(r)) continue;
+                    proposals[p].push(r);
+
+                    if (!matchR.hasOwnProperty(r)) {
+                        matchR[r] = p;
+                        matchP[p] = r;
+                        break;
+                    } else {
+                        let cur = matchR[r];
+                        let rPrefs = prefR[r] || [];
+                        let idxP = rPrefs.indexOf(p);
+                        let idxCur = rPrefs.indexOf(cur);
+                        
+                        if (idxP !== -1 && idxCur !== -1 && idxP < idxCur) {
+                            matchR[r] = p;
+                            matchP[p] = r;
+                            delete matchP[cur];
+                            free.push(cur);
+                            break;
+                        }
+                    }
+                }
+            }
+            // Format match
+            let finalMatch = {...matchP};
+            for (let r in matchR) finalMatch[r] = parseInt(matchR[r]);
+            return finalMatch;
+        }
+
+        // --- 2. Borda Count ---
+        function getBordaScores(n, prefs) {
+            let scores = {};
+            for (let i = 1; i <= n; i++) scores[i] = 0;
+            for (let i = 1; i <= n; i++) {
+                (prefs[i] || []).forEach((cand, rank) => {
+                    if (scores.hasOwnProperty(cand)) scores[cand] += Math.max(0, n - 1 - rank);
+                });
+            }
+            return scores;
+        }
+
+        // --- 3. Stability Check (CORRECTED) ---
+        function getUtility(i, role, j, rolePref, g) {
+            let target = rolePref[i] || 'L';
+            let rolePayoff = (target === role) ? 10 : 5;
+            let matchPayoff = (j !== null && g[i] && g[i].hasOwnProperty(j)) ? g[i][j] : 0;
+            return rolePayoff + matchPayoff;
+        }
+
+        function checkStability(match, L, F, rolePref, g) {
+            let agents = Object.keys(g).map(Number);
+            let blockingPairs = [];
+            let isStable = true;
+
+            let currentUtilities = {};
+            agents.forEach(i => {
+                let ri = L.has(i) ? 'L' : 'F';
+                let partner = match.hasOwnProperty(i) ? match[i] : null;
+                currentUtilities[i] = getUtility(i, ri, partner, rolePref, g);
+            });
+
+            for (let i of agents) {
+                for (let j of agents) {
+                    if (i >= j) continue;
+
+                    let ri = L.has(i) ? 'L' : 'F';
+                    let rj = L.has(j) ? 'L' : 'F';
+
+                    // --- CRITICAL FIX: Ignore pairs with same role ---
+                    if (ri === rj) continue; 
+
+                    let u_i_with_j = getUtility(i, ri, j, rolePref, g);
+                    let u_j_with_i = getUtility(j, rj, i, rolePref, g);
+
+                    if (u_i_with_j > currentUtilities[i] && u_j_with_i > currentUtilities[j]) {
+                        isStable = false;
+                        blockingPairs.push(`(${i}, ${j})`);
+                    }
+                }
+            }
+            return { isStable, blockingPairs };
+        }
+
+        // --- 4. Logic ---
+        function runLogic(n, prefs, rolePref) {
+            let log = [];
+            
+            // Build utility matrix g
+            let g = {};
+            for (let i = 1; i <= n; i++) {
+                g[i] = {};
+                (prefs[i] || []).forEach((cand, rank) => g[i][cand] = 1 - 0.2 * rank);
+            }
+
+            // Global Borda
+            let globalBorda = getBordaScores(n, prefs);
+            log.push(`> Global Borda Scores: ${JSON.stringify(globalBorda)}`);
+
+            // Fix Mutual Pairs
+            let fixedRoles = {};
+            let potentialPairs = [];
+
+            for (let i = 1; i <= n; i++) {
+                (prefs[i] || []).forEach((partner, rankI) => {
+                    if (partner > i) {
+                        let rankJ = (prefs[partner] || []).indexOf(i);
+                        if (rankJ !== -1) {
+                            potentialPairs.push({u: i, v: partner, score: rankI + rankJ});
+                        }
+                    }
+                });
+            }
+            potentialPairs.sort((a, b) => a.score - b.score);
+
+            potentialPairs.forEach(p => {
+                let u = p.u, v = p.v;
+                if (!fixedRoles[u] && !fixedRoles[v]) {
+                    // Decide roles based on Borda if Role Prefs are same
+                    let prefU = rolePref[u] || 'L', prefV = rolePref[v] || 'L';
+                    if (prefU !== prefV) {
+                        fixedRoles[u] = prefU; fixedRoles[v] = prefV;
+                    } else {
+                        if (globalBorda[u] >= globalBorda[v]) { fixedRoles[u] = 'L'; fixedRoles[v] = 'F'; }
+                        else { fixedRoles[u] = 'F'; fixedRoles[v] = 'L'; }
+                    }
+                    log.push(`> Fixed Pair (${u}, ${v}) [Score ${p.score}] -> ${u}:${fixedRoles[u]}, ${v}:${fixedRoles[v]}`);
+                }
+            });
+
+            // Fill Remaining
+            let remaining = [];
+            for (let i = 1; i <= n; i++) if (!fixedRoles[i]) remaining.push(i);
+            remaining.sort((a, b) => globalBorda[b] - globalBorda[a]);
+
+            let targetL = Math.floor(n / 2);
+            let currentL = Object.values(fixedRoles).filter(r => r === 'L').length;
+            let neededL = targetL - currentL;
+
+            let leaders = [], followers = [];
+            for (let k in fixedRoles) (fixedRoles[k] === 'L' ? leaders : followers).push(parseInt(k));
+            
+            remaining.forEach((ag, idx) => (idx < neededL ? leaders : followers).push(ag));
+            
+            leaders.sort((a,b)=>a-b); followers.sort((a,b)=>a-b);
+            let LSet = new Set(leaders), FSet = new Set(followers);
+            
+            log.push(`> Partition -> Leaders: [${leaders}], Followers: [${followers}]`);
+
+            // Run DA
+            let prefL = {}, prefF = {};
+            leaders.forEach(i => prefL[i] = (prefs[i]||[]).filter(x => FSet.has(x)));
+            followers.forEach(i => prefF[i] = (prefs[i]||[]).filter(x => LSet.has(x)));
+
+            let match = deferredAcceptance(leaders, followers, prefL, prefF);
+            return { match, LSet, FSet, g, log };
+        }
+
+        // --- 5. Run ---
+        function runMechanism() {
+            let n = parseInt(document.getElementById('numAgents').value);
+            if (!n) return;
+
+            let prefs = {};
+            let prefLines = document.getElementById('preferences').value.trim().split('\n');
+            for (let i = 0; i < n; i++) {
+                prefs[i+1] = (prefLines[i] || "").trim().split(/\s+/).map(Number).filter(x => x && x !== i+1);
+            }
+
+            let rolePref = {};
+            let roleParts = document.getElementById('roles').value.trim().split(/[\s,]+/);
+            for (let i = 0; i < n; i++) rolePref[i+1] = (roleParts[i] || 'L').toUpperCase();
+
+            let res = runLogic(n, prefs, rolePref);
+            let txt = res.log.join('\n') + "\n\n=== MATCHING ===\n";
+            
+            let printed = new Set();
+            for (let i = 1; i <= n; i++) {
+                if (printed.has(i)) continue;
+                let p = res.match[i];
+                let rI = res.LSet.has(i) ? 'L' : 'F';
+                if (p) {
+                    let rP = res.LSet.has(p) ? 'L' : 'F';
+                    txt += `Agent ${i} (${rI}) <--> Agent ${p} (${rP})\n`;
+                    printed.add(i); printed.add(p);
+                } else {
+                    txt += `Agent ${i} (${rI}) -- Unmatched\n`;
+                }
+            }
+
+            let stab = checkStability(res.match, res.LSet, res.FSet, rolePref, res.g);
+            txt += "\n=== VERIFICATION ===\n";
+            if (stab.isStable) txt += "Result: STABLE (Bipartite). No blocking pairs between L and F.";
+            else txt += `Result: UNSTABLE.\nBlocking Pairs: ${stab.blockingPairs.join(', ')}`;
+
+            document.getElementById('output').textContent = txt;
+        }
+    </script>
+</body>
+</html>
